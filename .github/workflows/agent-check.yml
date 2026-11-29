@@ -1,0 +1,53 @@
+# Manual Lean check for candidate proof files, on this public fork's free Actions runners.
+# Trigger: gh workflow run agent-check.yml -f path=lean/PEqualNP/Outside/L_meta_X.lean -f ref=<branch>
+name: agent-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: "Lean file path, relative to the repository root"
+        required: true
+        type: string
+      ref:
+        description: "Git ref containing the file"
+        required: false
+        type: string
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LEAN_FILE: ${{ inputs.path }}
+    steps:
+      - name: Check out candidate ref
+        uses: actions/checkout@v4
+        with:
+          repository: Topgamer2026/pequalnp-proofs
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install elan
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Mathlib cache
+        working-directory: lean
+        run: |
+          set -euo pipefail
+          lake exe cache get
+
+      - name: Compile candidate
+        working-directory: lean
+        run: |
+          set -euo pipefail
+          f="${LEAN_FILE#lean/}"
+          test -f "$f" || { echo "REFUSED: $LEAN_FILE not found"; exit 2; }
+          lake env lean "$f"
