@@ -1,0 +1,63 @@
+# Long-running SAT search for the L-meta-95373 lower bound, on free public-repo Actions.
+name: sat-solve
+
+on:
+  workflow_dispatch:
+    inputs:
+      s:
+        description: "Gate budget to test"
+        required: true
+        type: string
+        default: "11"
+      solver:
+        description: "pysat solver name"
+        required: false
+        type: string
+        default: "cadical195"
+      budget:
+        description: "Conflict budget"
+        required: false
+        type: string
+        default: "50000000"
+
+permissions:
+  contents: read
+
+jobs:
+  solve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      S: ${{ inputs.s }}
+      SOLVER: ${{ inputs.solver }}
+      BUDGET: ${{ inputs.budget }}
+    steps:
+      - name: Check out SAT scripts
+        uses: actions/checkout@v4
+        with:
+          repository: Topgamer2026/pequalnp-proofs
+          ref: agent/sat
+          fetch-depth: 1
+
+      - name: Set up Python and solver
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet python-sat
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cadical
+
+      - name: Solve
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          cd sat
+          timeout 20000 python3 run_sat.py "$S" "$SOLVER" "$BUDGET" > ../out/result.txt 2>&1
+          echo "rc=$?" >> ../out/result.txt
+          cat ../out/result.txt | tail -20
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sat-result-s-${{ inputs.s }}
+          path: out/
