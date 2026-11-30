@@ -50,4 +50,7 @@ jobs:
           set -euo pipefail
           f="${LEAN_FILE#lean/}"
           test -f "$f" || { echo "REFUSED: $LEAN_FILE not found"; exit 2; }
-          lake env lean "$f"
+          mod="${f%.lean}"
+          mod="${mod//\//.}"
+          echo "building module: $mod"
+          lake build "+$mod"
