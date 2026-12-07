@@ -17,6 +17,7 @@ import PEqualNP.Defs.ProofComplexityResK
 import PEqualNP.Defs.ProofComplexityRestrict
 import PEqualNP.Defs.ProofComplexityBit
 import PEqualNP.Defs.ProofComplexityPC
+import PEqualNP.Defs.ProofComplexityPC3
 import PEqualNP.Defs.ProofComplexityMoment
 import PEqualNP.Defs.ProofComplexityChain
 import PEqualNP.Defs.ProofComplexityGeneral
@@ -84,6 +85,13 @@ import PEqualNP.Defs.FactorSubst
 import PEqualNP.Defs.TwoColour
 import PEqualNP.Defs.Represents
 import PEqualNP.Defs.BranchingProgram
+import PEqualNP.Defs.SyntacticFold
+import PEqualNP.Defs.TensorRank
+import PEqualNP.Defs.FoldExtra
+import PEqualNP.Defs.Silent
+import PEqualNP.Defs.UniformTemplate
+import PEqualNP.Defs.ComparatorBank
+import PEqualNP.Defs.ReadOnceFormula
 
 /-!
 # The definitions root

@@ -3,7 +3,9 @@
 // is built. Plain node, no dependencies. Every value this script hands back to the shell has
 // passed a strict pattern, so the shell never sees free text from a pull request.
 //
-//   node outside-guard.mjs pr <pr.json> <files.json> <tree.json> <repo> <default branch> <out dir>
+//   node outside-guard.mjs pr <pr.json> <files.json> <entry listing> <repo> <default branch> <out dir> [kind]
+//       (<entry listing>: the raw output of `git ls-tree --full-tree -l -z <head> -- <the one path>` on a trees-only
+//        fetch of the head commit, read strictly by parseLsTree; empty when the path is not in the tree)
 //   node outside-guard.mjs gap <gaps.json> <gap id> <file path> <out dir> [check|refute|reduce]
 //       (for a VALUE STEP the statement written is the desk's template with the file name's k put in)
 //   node outside-guard.mjs gap-of-file <gaps.json> <file path> <out dir>
@@ -19,8 +21,23 @@
 // T1 -> ... -> Tk -> S; it is judged only when the run asks for kind reduce AND the desk's row of S
 // carries `reductions: true`. An R_ file is refused for every other kind, an L_ file for reduce.
 // Without a kind argument (the advisory run) an R_ file is refused.
-// A SURPLUS run (kind surplus) judges a second right file of a unit against the unit's own statement; it takes an L_ file only
-// and is never landed. The unit may still be open (judged as a check) or already CHECKED (the checked entry's own statement).
+// A SURPLUS run (kind surplus) judges a second right file of a unit against the unit's own statement; it takes an L_ file
+// or a reporter file and is never landed. The unit may still be open (judged as a check) or already CHECKED (the checked entry's own statement).
+// A REPORTER FILE (drain owner ruling 6b15b09c9a83) is lean/PEqualNP/Outside/reporter/<stem>__<hash8>.lean: the reporter's own
+// file of a CHECKED unit, <stem> the checked entry's file stem (L_<gap>), <hash8> the first 8 hex of sha256 of the pull
+// request author's lowercased login (checkPr holds the name to the author). Judged by a run of kind surplus only, against
+// the checked entry's statement and imports, and only when that entry's `reporters` list holds the author's FULL hash
+// (64 lowercase hex: the pr mode writes it as pr.author_sha256, the gap mode reads it from the same folder). <hash8> alone is
+// 32 bits against a public list, so it only names the file; an entry that is not 64 lowercase hex is ignored; no list: refused.
+// Its theorem is PEqualNP.Outside.reporter.<stem>__<hash8>. Never landed: land-by-push reads FILE_RE, which it is not in.
+// A VALUE FILE ON A CHECKED VALUE STEP (drain owner ruling 6b15b6048f4a): kind surplus takes a V_ file of a CHECKED value row,
+// judged by valueGap against the checked entry's template with k put in (the entry must carry template, value_holes and
+// value_max). The account must be on the entry's lease_holders (64-hex sha256 of each lowercased login that held the row's
+// lease; pr.author_sha256 from the pr mode; other entries ignored; no list: refused), and k must be the k of the entry's own
+// file (the proof on record). An OPEN value row stays kind check. The file may already be on main (the same k as the proof that landed):
+// the pull request then shows it MODIFIED, which is taken only by a run of kind surplus (the pr mode's kind) on a checked
+// value row whose file is that very path (the gap mode reads pr.status from the pr mode's folder). Never landed: the lander
+// takes only a pull request that ADDS one file whose path is not on main.
 //
 // A VALUE STEP is a desk row of kind `value`: it carries no statement, but a `template` (the fleet's
 // own text) holding the token @@VALUE@@ `value_holes` times, and a bound `value_max`. A claim that the
@@ -39,6 +56,7 @@
 // Exit 3: bad usage.
 import { lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 // An outside file: L_<gap>.lean (a proof or refutation) or R_<gap>_<n>.lean (a reduction).
@@ -51,7 +69,12 @@ export const VALUE_RE = /^(0|[1-9][0-9]{0,3})$/;
 export const V_FILE_RE = /^lean\/PEqualNP\/Outside\/V_[a-z0-9_]+__k(0|[1-9][0-9]{0,3})\.lean$/;
 export const VALUE_TOKEN = '@@VALUE@@';
 export const MAX_HOLES = 16;
-const outsideFile = (f) => FILE_RE.test(f) || V_FILE_RE.test(f);
+// A reporter's own file of a CHECKED unit (kind surplus only, never landed). Kept OUT of FILE_RE on purpose, as V_ is.
+export const REPORTER_FILE_RE = /^lean\/PEqualNP\/Outside\/reporter\/(L_[a-z0-9_]+)__([0-9a-f]{8})\.lean$/;
+export const authorSha256 = (login) => createHash('sha256').update(String(login).toLowerCase()).digest('hex');
+export const reporterHash = (login) => authorSha256(login).slice(0, 8);
+const FULL_HASH_RE = /^[0-9a-f]{64}$/;
+const outsideFile = (f) => FILE_RE.test(f) || V_FILE_RE.test(f) || REPORTER_FILE_RE.test(f);
 export const KINDS = ['check', 'refute', 'reduce', 'surplus'];
 const FILE_SAY = 'the one file must be lean/PEqualNP/Outside/L_<gap>.lean (or R_<gap>_<n>.lean, n from 1 to 999, for a reduction; or V_<gap>__k<k>.lean for a value step)';
 const ONE_FILE_SAY = "one file per pull request, so send each step as its own pull request";
@@ -59,8 +82,9 @@ const ONE_FILE_SAY = "one file per pull request, so send each step as its own pu
 export function checkFileKind(file, kind) {
   if (typeof file !== 'string' || !outsideFile(file)) refuse(FILE_SAY);
   if (kind !== undefined && !KINDS.includes(kind)) refuse(`the kind must be check, refute, reduce or surplus, not ${kind}`);
-  if (kind === 'surplus' && !L_FILE_RE.test(file)) refuse(`a run of kind surplus judges only a proof file lean/PEqualNP/Outside/L_<gap>.lean, not ${file}`);
-  if (V_FILE_RE.test(file) && kind !== undefined && kind !== 'check') refuse(`${file} is a value file (V_<gap>__k<k>); it is judged only by a run of kind check`);
+  if (REPORTER_FILE_RE.test(file) && kind !== 'surplus') refuse(`${file} is a reporter file (reporter/<stem>__<hash8>); it is judged only by a run of kind surplus`);
+  if (kind === 'surplus' && !L_FILE_RE.test(file) && !REPORTER_FILE_RE.test(file) && !V_FILE_RE.test(file)) refuse(`a run of kind surplus judges only a proof file lean/PEqualNP/Outside/L_<gap>.lean, not ${file}`);
+  if (V_FILE_RE.test(file) && kind !== undefined && kind !== 'check' && kind !== 'surplus') refuse(`${file} is a value file (V_<gap>__k<k>); it is judged only by a run of kind check (or surplus, on a checked value step)`);
   if (R_FILE_RE.test(file) && kind !== 'reduce') refuse(`${file} is a reduction file (R_<gap>_<n>); it is judged only by a run of kind reduce`);
   if (L_FILE_RE.test(file) && kind === 'reduce') refuse(`a run of kind reduce judges only a reduction file lean/PEqualNP/Outside/R_<gap>_<n>.lean, not ${file}`);
   return file;
@@ -68,6 +92,12 @@ export function checkFileKind(file, kind) {
 export const GAP_RE = /^L-[a-z0-9]+(-[a-z0-9]+)*$/;
 export const MODULE_RE = /^PEqualNP(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 export const MAX_BYTES = 512 * 1024;
+// (CERT-ROUTE CAP, P0 6b13476e, og-checker-oncall 5 Dec) A file of the certificate route carries its LRAT certificate as data: even the
+// smallest six-input refutation is ~800 KB of tokens. The pull request may be up to ROUTE_MAX_BYTES; after the gap is read, a file larger
+// than MAX_BYTES passes only when the desk row's import list names a first-party link module of the route (gap.maxbytes, below).
+export const ROUTE_MAX_BYTES = 16 * 1024 * 1024;
+export const ROUTE_MODULES = ['PEqualNP.Library.LRAT.LinkNot', 'PEqualNP.Library.LRAT.LinkN2', 'PEqualNP.Library.LRAT.LinkSize6'];
+export const maxBytesOf = (imports) => (Array.isArray(imports) && imports.some((m) => ROUTE_MODULES.includes(m)) ? ROUTE_MAX_BYTES : MAX_BYTES);
 const SHA_RE = /^[0-9a-f]{40}$/;
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(\[bot\])?$/;
 
@@ -99,9 +129,38 @@ const refuseAll = (problems) => {
 const json = (path) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return refuse(`${path} is not JSON`); } };
 const moduleOf = (file) => file.slice('lean/'.length, -'.lean'.length).split('/').join('.');
 
+// THE ONE ENTRY OF THE HEAD COMMIT (30 Nov): the workflows no longer read the whole tree of the head through the API
+// (a recursive read is cut short at 100,000 entries and the download was capped at 20,000,000 bytes, so a large enough
+// tree refused every run). They fetch the head commit's trees only (git fetch --depth 1 --filter=blob:none, by its
+// 40-character id) and list the ONE path: `git ls-tree --full-tree -l -z <head> -- <path>`. This reads that listing
+// STRICTLY: records ended by NUL, each `<6 octal digits> <blob|tree|commit> <40 hex> <size, right-aligned, or -><TAB><path>`.
+// Any record of another shape, or bytes after the last NUL, refuses the run; an empty listing is no entry at all
+// (checkPr then refuses: not in the tree). The entries take the API's shape, so checkPr judges them as before.
+export const MAX_LISTING = 65536;
+const LS_TREE_RE = /^([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}) +(0|[1-9][0-9]{0,15}|-)\t([^\0]+)$/;
+const LISTING_SAY = 'the listing of the head commit is not in the form git ls-tree -l -z gives; nothing was judged';
+export function parseLsTree(text) {
+  if (typeof text !== 'string' || text.length > MAX_LISTING) refuse(LISTING_SAY);
+  if (text === '') return [];
+  if (!text.endsWith('\0')) refuse(LISTING_SAY);
+  return text.slice(0, -1).split('\0').map((rec) => {
+    const m = LS_TREE_RE.exec(rec);
+    if (!m) refuse(LISTING_SAY);
+    const [, mode, type, sha, size, path] = m;
+    return { path, type, mode, sha, size: size === '-' ? null : Number(size) };
+  });
+}
+const listing = (path) => {
+  let raw; try { raw = readFileSync(path); } catch { return refuse('the listing of the head commit could not be read; nothing was judged'); }
+  if (raw.length > MAX_LISTING) refuse(LISTING_SAY);
+  let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { return refuse(LISTING_SAY); }
+  return { tree: parseLsTree(text), truncated: false };
+};
+
 // The pull request must add exactly one file, the allowed kind, as a plain file, and nothing else.
 // Read from the API's own answers: the pull request, its file list, the tree of its head commit.
-export function checkPr(pr, files, tree, repo, defaultBranch) {
+// `kind` is the run's kind (the pr mode's optional last argument): only surplus admits a MODIFIED value file.
+export function checkPr(pr, files, tree, repo, defaultBranch, kind) {
   if (pr?.state !== 'open') refuse('the pull request is not open');
   if (pr.base?.repo?.full_name !== repo) refuse('the pull request is not against this repository');
   if (pr.base?.ref !== defaultBranch) refuse(`the pull request is not against ${defaultBranch}`);
@@ -117,7 +176,9 @@ export function checkPr(pr, files, tree, repo, defaultBranch) {
   if (!Array.isArray(files) || files.length !== 1) refuse(Array.isArray(files) && files.length > 1 ? ONE_FILE_SAY : "the pull request must add exactly one file");
   const f = files[0];
   if (typeof f.filename !== 'string' || !outsideFile(f.filename)) refuse(FILE_SAY);
-  if (f.status !== 'added') refuse(`the file must be added, not ${f.status}`);
+  if (f.status !== 'added' && !(f.status === 'modified' && kind === 'surplus' && V_FILE_RE.test(f.filename))) refuse(`the file must be added, not ${f.status}`);
+  const rp = REPORTER_FILE_RE.exec(f.filename);
+  if (rp && rp[2] !== reporterHash(author)) refuse(`the reporter file must be named with the first 8 hex of sha256 of your lowercased login; for this account it is lean/PEqualNP/Outside/reporter/${rp[1]}__${reporterHash(author)}.lean`);
   if (!SHA_RE.test(f.sha ?? '')) refuse('the file list names no content hash');
   // The tree says what kind of entry it is. 100644 is a plain file: a symbolic link is 120000,
   // an executable 100755, a submodule 160000, and each is refused.
@@ -127,8 +188,8 @@ export function checkPr(pr, files, tree, repo, defaultBranch) {
   const e = entries[0];
   if (e.type !== 'blob' || e.mode !== '100644') refuse('the file must be a plain file (not a link, not executable)');
   if (e.sha !== f.sha) refuse('the file list and the tree disagree about the content');
-  if (!Number.isInteger(e.size) || e.size < 1 || e.size > MAX_BYTES) refuse(`the file must be between 1 and ${MAX_BYTES} bytes`);
-  return { file: f.filename, module: moduleOf(f.filename), head, blob: f.sha, author, size: e.size };
+  if (!Number.isInteger(e.size) || e.size < 1 || e.size > ROUTE_MAX_BYTES) refuse(`the file must be between 1 and ${ROUTE_MAX_BYTES} bytes`);   // (CERT-ROUTE CAP) the gap step holds every other row to MAX_BYTES
+  return { file: f.filename, module: moduleOf(f.filename), head, blob: f.sha, author, author_sha256: authorSha256(author), size: e.size, status: f.status };
 }
 
 // THE NUMBER OF A REDUCTION (2026-11-26, the operator's yes on the checker seat's B2 answer). Nobody hands out k in
@@ -219,9 +280,15 @@ export function checkClaims(v, file) {
 // The gap as the desk posts it. Its file must be the file of the pull request; for a reduction,
 // the pull request's file is R_<the gap's L_ name without L_>_<n>.lean. `want` is the run's kind
 // (undefined: none given, so the desk's kind stands and an R_ file is refused).
-export function checkGap(gaps, pick, file, want) {
+// `author` is the pull request author's full hash (authorSha256), needed only for a reporter file.
+// `status` is the pull request's change type of the file (pr.status); 'modified' is judged only on a checked value row.
+export function checkGap(gaps, pick, file, want, author, status) {
   const all = Array.isArray(gaps?.gaps) ? gaps.gaps : refuse('the gap list has no gaps');
+  const modified = status === 'modified';
+  if (status !== undefined && status !== 'added' && !(modified && want === 'surplus' && V_FILE_RE.test(file ?? ''))) refuse(`the file must be added, not ${status}`);
   const found = all.filter(pick);
+  const rp = REPORTER_FILE_RE.exec(file ?? '');
+  if (rp) checkFileKind(file, want);   // a reporter file is refused at once for every kind but surplus
   // SURPLUS (a second right file on a unit): judged against the unit's own statement, never landed. A step still open is
   // judged as an ordinary check would be; a step already CHECKED is judged against the statement its checked entry carries,
   // and only for that entry's own file. This lookup comes before the CHECKED and WITHDRAWN refusals, for surplus only.
@@ -230,8 +297,21 @@ export function checkGap(gaps, pick, file, want) {
     if (done) {
       checkFileKind(file, want);
       if (typeof done.id !== 'string' || !GAP_RE.test(done.id)) refuse('the checked entry has a malformed id');
-      if (done.file !== file) refuse(`the file of the checked step ${done.id} is not the file of this pull request`);
-      if (done.module !== undefined && done.module !== moduleOf(file)) refuse(`the checked step ${done.id} names a module that is not its file`);
+      if (rp) {
+        // A REPORTER FILE: the checked entry is found by the stem, and the account must be on its reporters list.
+        if (done.file !== `lean/PEqualNP/Outside/${rp[1]}.lean`) refuse(`the reporter file's stem ${rp[1]} is not the file stem of the checked step ${done.id}`);
+        if (typeof author !== 'string' || !FULL_HASH_RE.test(author) || author.slice(0, 8) !== rp[2]) refuse(`the author's full hash is not at hand or does not match the reporter file's name, so the reporter file is not judged`);
+        if (!Array.isArray(done.reporters) || !done.reporters.some((h) => typeof h === 'string' && FULL_HASH_RE.test(h) && h === author)) refuse(`no first report is on record for this account on the step ${done.id}, so its reporter file is not judged`);
+      } else if (V_FILE_RE.test(file)) {
+        // A VALUE FILE: judged against the checked entry's template with the file name's k put in (valueGap, as for an open row).
+        if (typeof done.template !== 'string' || !done.template.trim() || done.value_holes === undefined || done.value_max === undefined) refuse(`the desk gives no template for the checked value step ${done.id}, so no second file of it is judged`);
+        if (typeof author !== 'string' || !FULL_HASH_RE.test(author) || !Array.isArray(done.lease_holders) || !done.lease_holders.some((h) => typeof h === 'string' && FULL_HASH_RE.test(h) && h === author)) refuse(`this account held no lease on the step ${done.id} on our record, so its value file is not judged`);
+        const kOn = typeof done.file === 'string' && V_FILE_RE.test(done.file) ? /__k([0-9]+)\.lean$/.exec(done.file)[1] : refuse(`the checked value step ${done.id} names no value file of its own, so no second file of it is judged`);
+        if (/__k([0-9]+)\.lean$/.exec(file)?.[1] !== kOn) refuse(`a second value file of a checked step must claim the same value k=${kOn} as the proof on record`);
+        if (modified && done.file !== file) refuse(`the pull request modifies ${file}, which is not the file of the checked step ${done.id}; only that file may already be on main`);
+        return { ...valueGap(done, file, 'check'), kind: 'surplus' };
+      } else if (done.file !== file) refuse(`the file of the checked step ${done.id} is not the file of this pull request`);
+      if (done.module !== undefined && done.module !== moduleOf(done.file)) refuse(`the checked step ${done.id} names a module that is not its file`);
       if (typeof done.statement !== 'string' || !done.statement.trim() || done.statement.includes('\0')) refuse(`the desk gives no statement for the checked step ${done.id} yet, so no second file of it is judged`);
       const imports = done.imports ?? [];
       if (!Array.isArray(imports) || !imports.every((m) => typeof m === 'string' && MODULE_RE.test(m))) refuse(`the checked step ${done.id} lists a malformed import`);
@@ -254,6 +334,8 @@ export function checkGap(gaps, pick, file, want) {
   }
   const g = found[0];
   if (typeof g.id !== 'string' || !GAP_RE.test(g.id)) refuse('the posted gap has a malformed id');
+  if (rp) refuse(`the step ${g.id} is still open, so a reporter file is not judged; send lean/PEqualNP/Outside/${rp[1]}.lean`);
+  if (modified) refuse(`the file must be added, not modified`);
   checkFileKind(file, want);
   if (g.kind === 'value') return valueGap(g, file, want);
   if (V_FILE_RE.test(file)) refuse(`${file} is a value file, and the desk does not post gap ${g.id} as a value step`);
@@ -274,6 +356,11 @@ export function checkGap(gaps, pick, file, want) {
     if (kind !== 'check') refuse(`gap ${g.id} is posted as a ${kind} step; a run of kind surplus judges only a second proof of a step posted to be proved`);
     return { id: g.id, statement: g.statement, imports, kind: 'surplus' };
   }
+  // A REFUTATION OF A STEP POSTED TO BE PROVED (P0 6b134049, 4 Dec: 23 contributor refutations of prove units were judged as
+  // proofs and REJECTED). A run of kind refute is admitted on a check step: the checker's refute kind proves that the file's
+  // theorem is exactly the negation of the desk's own statement for the step (tools/check-lean.mjs, rule 4), so soundness
+  // does not move; only which of the two verdicts the run may reach. The reverse (check on a refute step) stays refused.
+  if (want === 'refute' && kind === 'check') return { id: g.id, statement: g.statement, imports, kind: 'refute' };
   if (want !== undefined && !reduce && want !== kind) refuse(`the run's kind is ${want}, and the desk posts gap ${g.id} as kind ${kind}`);
   if (!reduce) return { id: g.id, statement: g.statement, imports, kind };
   // A REDUCTION (dark until the desk opens a step to it): the theorem is T1 -> ... -> Tk -> S, so
@@ -342,8 +429,8 @@ export function checkImports(bytes, allowed) {
 }
 
 // The text of the file's bytes. What cannot be read as text is refused at once, alone.
-const textOf = (bytes) => {
-  if (bytes.length > MAX_BYTES) refuse(`the file is larger than ${MAX_BYTES} bytes`);
+const textOf = (bytes, max = MAX_BYTES) => {
+  if (bytes.length > max) refuse(`the file is larger than ${max} bytes`);
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return refuse('the file is not UTF-8 text'); }
   if (text.includes('\0')) refuse('the file holds a NUL byte');
@@ -358,8 +445,8 @@ const plainChars = (text) => {
   if (INVISIBLE.test(text)) refuse('the file holds invisible or direction-changing characters');
 };
 
-function importProblems(bytes, allowed, problems) {
-  const text = textOf(bytes);
+function importProblems(bytes, allowed, problems, max = MAX_BYTES) {
+  const text = textOf(bytes, max);
   const lines = text.split('\n').map((l) => l.replace(/\r$/, ''));
   const ok = typeof allowed === 'function' ? { has: allowed } : new Set(allowed);
   const seen = [];
@@ -396,7 +483,8 @@ function importProblems(bytes, allowed, problems) {
 // The only attributes are `@[simp]` and `@[local simp]`; the only options are four limits.
 const B = String.raw`(?<![A-Za-z0-9_])`, A = String.raw`(?![A-Za-z0-9_])`;
 const FORBIDDEN = new RegExp([
-  String.raw`"|[«»]|simproc|builtin_|native|bv_decide|ofReduce|reduceNat|reduceBool`,
+  String.raw`"|[«»]|simproc|builtin_|bv_decide|ofReduce|reduceNat|reduceBool`,
+  '|' + B + '(?:native_decide|native)' + A,
   '|' + B + String.raw`(Lean|System|IO|Elab|Meta|Lake|FS|Process|EIO)` + A,
   String.raw`|_root_|RealWorld|BaseIO|include_str|notation|[A-Za-z_][A-Za-z0-9_']*[A-Za-z0-9_']%|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab`,
   '|' + B + String.raw`elab|` + B + String.raw`macro|` + B + 'syntax' + A + '|' + B + 'attribute' + A,
@@ -413,7 +501,7 @@ const RAW_WORDS = new Set([
   '"', '«', '»', '$(', '%[', '@[', '`(tactic|', '`(term|', '`(command|', '`(conv|', '`(doElem|',
   '#eval', '#check', '#print', '#reduce', '#synth', '#exit', '#help', '#lint', '#guard', '#guard_msgs',
   '#find', '#simp', '#norm_num', '#conv', '#where', '#time', '#check_failure', '#adaptation_note',
-  'simproc', 'builtin_', 'native', 'bv_decide', 'ofReduce', 'reduceNat', 'reduceBool',
+  'simproc', 'builtin_', 'native', 'native_decide', 'bv_decide', 'ofReduce', 'reduceNat', 'reduceBool',
   'Lean', 'System', 'IO', 'Elab', 'Meta', 'Lake', 'FS', 'Process', 'EIO',
   '_root_', 'RealWorld', 'BaseIO', 'include_str', 'notation', 'polyrith', 'initialize',
   'run_cmd', 'run_tac', 'run_elab', 'run_meta', 'by_elab', 'elab', 'macro', 'syntax', 'attribute',
@@ -507,7 +595,7 @@ export function checkOwnNamespace(text, module) {
 // reported line by line), so the next problem is found too.
 function namespaceProblems(text, module, problems) {
   const reduction = REDUCTION_MODULE_RE.test(module);
-  if (!OUTSIDE_MODULE_RE.test(module) && !VALUE_MODULE_RE.test(module) && !reduction) { problems.push({ at: -1, why: `${module} is not the module of an outside proof file` }); return; }
+  if (!OUTSIDE_MODULE_RE.test(module) && !VALUE_MODULE_RE.test(module) && !REPORTER_MODULE_RE.test(module) && !reduction) { problems.push({ at: -1, why: `${module} is not the module of an outside proof file` }); return; }
   if (module.endsWith('_aux')) problems.push({ at: -1, why: 'the file name may not end in _aux (that suffix names the helper namespace of another file)' });
   const own = (n) => n === module || n.startsWith(`${module}.`) || n === `${module}_aux` || n.startsWith(`${module}_aux.`);
   const fix = `put every helper inside \`namespace ${module}\` ... \`end ${module}\`; only the imports and the theorem stay outside`;
@@ -561,7 +649,9 @@ function namespaceProblems(text, module, problems) {
 // read the same text, and every problem of all three is refused at once, in file order.
 export function checkProofFile(bytes, allowed, module) {
   const problems = [];
-  const seen = importProblems(bytes, allowed, problems);
+  // (CERT-ROUTE CAP) the judged file is held to the size its row admits (allowed is the desk row's import list); an
+  // outside module read by the closure stays at MAX_BYTES (checkImports).
+  const seen = importProblems(bytes, allowed, problems, maxBytesOf(allowed));
   namespaceProblems(new TextDecoder().decode(bytes), module, problems);
   refuseAll(problems);
   return seen;
@@ -589,6 +679,8 @@ export const OUTSIDE_MODULE_RE = /^PEqualNP\.Outside\.L_[a-z0-9_]+$/;
 export const REDUCTION_MODULE_RE = /^PEqualNP\.Outside\.R_[a-z0-9_]+_[1-9][0-9]{0,2}$/;
 // The module of a value file. Never a listed import either: a gap lists only L_ modules.
 export const VALUE_MODULE_RE = /^PEqualNP\.Outside\.V_[a-z0-9_]+__k(0|[1-9][0-9]{0,3})$/;
+// The module of a reporter file. Never a listed import either.
+export const REPORTER_MODULE_RE = /^PEqualNP\.Outside\.reporter\.L_[a-z0-9_]+__[0-9a-f]{8}$/;
 export const MAX_OUTSIDE = 16;
 const PROJECT_RE = /^(PEqualNP|CheckerSuite)(\.[A-Za-z][A-Za-z0-9_]*)*$/;
 const BASE_ROOT_RE = /^PEqualNP(\.[A-Za-z][A-Za-z0-9_]*)*$/;
@@ -667,19 +759,24 @@ export function importClosure(listed, read, judged) {
 const put = (dir, name, value) => writeFileSync(join(dir, name), value);
 const main = () => {
   const [cmd, ...a] = process.argv.slice(2);
-  if (cmd === 'pr' && a.length === 6) {
-    const r = checkPr(json(a[0]), json(a[1]), json(a[2]), a[3], a[4]);
+  if (cmd === 'pr' && (a.length === 6 || a.length === 7)) {
+    const r = checkPr(json(a[0]), json(a[1]), listing(a[2]), a[3], a[4], a[6]);
     for (const [k, v] of Object.entries(r)) put(a[5], `pr.${k}`, `${v}\n`);
   } else if ((cmd === 'gap' && (a.length === 4 || a.length === 5)) || (cmd === 'gap-of-file' && a.length === 3)) {
     const byId = cmd === 'gap';
     const [gapsPath, file, out] = byId ? [a[0], a[2], a[3]] : a;
     if (byId && !GAP_RE.test(a[1])) refuse('the gap id is malformed');
-    const g = checkGap(json(gapsPath), byId ? (x) => x?.id === a[1] : rowOfFile(file), file, byId ? a[4] : undefined);
+    // A reporter file, and a value file of a surplus run, is bound to the author's full hash, which the pr mode wrote into this same folder (pr.author_sha256).
+    let author; if (REPORTER_FILE_RE.test(file) || V_FILE_RE.test(file)) { try { author = readFileSync(join(out, 'pr.author_sha256'), 'utf8').replace(/\n$/, ''); } catch { author = undefined; } }
+    // The change type the pr mode wrote into this same folder (pr.status), when it is there.
+    let status; try { status = readFileSync(join(out, 'pr.status'), 'utf8').replace(/\n$/, ''); } catch { status = undefined; }
+    const g = checkGap(json(gapsPath), byId ? (x) => x?.id === a[1] : rowOfFile(file), file, byId ? a[4] : undefined, author, status);
     put(out, 'gap.id', `${g.id}\n`);
     put(out, 'statement.txt', g.statement);          // the posted text, byte for byte
     put(out, 'imports.json', JSON.stringify(g.imports));
     put(out, 'imports.txt', g.imports.map((m) => `${m}\n`).join(''));
     put(out, 'gap.kind', `${g.kind}\n`);
+    put(out, 'gap.maxbytes', `${maxBytesOf(g.imports)}\n`);   // (CERT-ROUTE CAP) the size this row admits
     // The kind the checker is called with (it knows check, refute and reduce only): a surplus run is checked as a check.
     put(out, 'checker.kind', `${g.kind === 'surplus' ? 'check' : g.kind}\n`);
   } else if (cmd === 'number' && a.length === 4) {
